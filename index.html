@@ -541,8 +541,8 @@ window.toggleSound = ()=>{ S.sound=!S.sound; $('soundChip').textContent = S.soun
 
 async function refresh(manual){
   if(S.loading || !S.unlocked) return;
-  // Soft sync while Settings editing or any modal is open — never wipe fresh UI.
-  if(!manual && (S.editing || isFormActive() || !$('md').hidden)) {
+  // Soft sync while Settings editing, modal open, or just after withdraw/settle.
+  if(!manual && (S.editing || isFormActive() || !$('md').hidden || (S.holdRefreshUntil && Date.now()<S.holdRefreshUntil))) {
     try{
       const ov = await api('/api/overview');
       S.overview = ov; S.err='';
@@ -560,6 +560,7 @@ async function refresh(manual){
   }catch(e){ S.err=e.message; toast(e.message); paintChrome(); }
   finally{ S.loading=false; }
 }
+function holdFresh(ms=8000){ S.holdRefreshUntil = Date.now() + ms; }
 window.refresh = refresh;
 
 function askPin(msg){
@@ -623,8 +624,10 @@ window.rq = async ()=>{
   if(amt > avail){ $('pe').textContent=`Amount exceeds available ${fmtN(avail)} TZS`; return; }
   if(!pin){ $('pe').textContent='PIN required'; return; }
   try{
-    await api('/api/batches/manual',{method:'POST',body:JSON.stringify({pin,destination:k,amount_tzs:amt})});
-    closeM(); toast(`Withdrawal ${fmtN(amt)} TZS requested`); S.tab='queue'; S.editing=false; await loadLive(); paint(true);
+    const out=await api('/api/batches/manual',{method:'POST',body:JSON.stringify({pin,destination:k,amount_tzs:amt})});
+    closeM(); holdFresh(10000); S.tab='queue'; S.editing=false; await loadLive(); paint(true);
+    const stBatch=out?.batch?.status||out?.payout?.status||'QUEUED';
+    toast(stBatch==='PAID'||out?.payout?.status==='PAID' ? `Paid ${fmtN(amt)} TZS via Snippe` : `Withdrawal ${fmtN(amt)} TZS · ${stBatch}`);
   }catch(e){ $('pe').textContent=e.message; }
 };
 
@@ -676,7 +679,7 @@ window.payOk = async (i)=>{
   const b=S.bt[i]; const pin=await askPin('Confirm paid'); if(!pin) return;
   try{
     await api('/api/batches/'+encodeURIComponent(b.code)+'/settle',{method:'POST',body:JSON.stringify({pin,outcome:'PAID',payment_ref:ref,reference:ref})});
-    closeM(); toast('Marked paid · PAID OUT updated'); await loadLive(); paint(true);
+    closeM(); holdFresh(10000); toast('Marked paid · PAID OUT updated'); await loadLive(); paint(true);
   }catch(e){ toast(e.message); }
 };
 window.failBatch = async (i)=>{

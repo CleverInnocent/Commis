@@ -95,6 +95,22 @@ export function requestManualWithdrawal(input: {
   });
 }
 
+/** Alias matching POST /api/withdrawals/request */
+export function requestWithdrawal(input: {
+  pin: string;
+  note?: string;
+  destination?: "primary" | "backup";
+  amount_tzs?: number;
+  amount?: number;
+  phone?: string;
+  account_ref?: string;
+}) {
+  return api("/api/withdrawals/request", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
 export function settleBatch(
   code: string,
   input: {

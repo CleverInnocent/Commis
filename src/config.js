@@ -38,9 +38,21 @@ const config = {
   /** Default off: commissions accumulate until manual withdraw. */
   autoBatchEnabled:
     (process.env.AUTO_BATCH_ENABLED ?? "false").trim().toLowerCase() === "true",
-  /** Optional HTTP B2C/disburse endpoint. Empty = Mode B manual queue. */
+  /** Optional legacy generic payout URL (unused when SNIPPE_API_KEY is set). */
   payoutProviderUrl: process.env.PAYOUT_PROVIDER_URL?.trim() || "",
   payoutProviderKey: process.env.PAYOUT_PROVIDER_KEY?.trim() || "",
+  /** Snippe Disbursement + collection webhooks (all optional at boot). */
+  snippeApiKey: process.env.SNIPPE_API_KEY?.trim() || "",
+  snippeWebhookSecret: process.env.SNIPPE_WEBHOOK_SECRET?.trim() || "",
+  snippeBaseUrl: (
+    process.env.SNIPPE_BASE_URL?.trim() || "https://api.snippe.sh"
+  ).replace(/\/$/, ""),
+  /** Public ledger origin for Snippe payout webhook_url (e.g. https://commisi.onrender.com). */
+  publicBaseUrl: (
+    process.env.COMMIS_PUBLIC_URL?.trim() ||
+    process.env.RENDER_EXTERNAL_URL?.trim() ||
+    ""
+  ).replace(/\/$/, ""),
   nodeEnv: process.env.NODE_ENV || "development",
 };
 

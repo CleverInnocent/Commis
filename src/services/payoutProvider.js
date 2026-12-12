@@ -1,16 +1,10 @@
 /**
- * Mode B payout initiator.
- *
- * Default (no PAYOUT_PROVIDER_URL): queue the batch for manual/operator send
- *   → status QUEUED.
- *
- * Optional HTTP provider: POST JSON payout request → status PROCESSING until
- * callback/operator settles to PAID or FAILED.
- *
- * Never embeds secrets; reads PAYOUT_PROVIDER_URL / PAYOUT_PROVIDER_KEY from env.
+ * Payout initiator: Snippe when SNIPPE_API_KEY is set, else Mode B manual queue,
+ * else optional legacy PAYOUT_PROVIDER_URL.
  */
 
 const { config } = require("../config");
+const { snippeConfigured, sendMobilePayout } = require("./snippe");
 
 /**
  * @param {{
@@ -23,6 +17,17 @@ const { config } = require("../config");
  * }} batch
  */
 async function initiatePayout(batch) {
+  if (snippeConfigured()) {
+    return sendMobilePayout({
+      amount_tzs: batch.amount_tzs,
+      msisdn: batch.msisdn,
+      recipient_name: batch.account_name || "Commission payout",
+      narration: batch.note || `Commis withdraw ${batch.code}`,
+      batch_code: batch.code,
+      provider: batch.provider,
+    });
+  }
+
   const url = (config.payoutProviderUrl || "").replace(/\/$/, "");
   if (!url) {
     return {
