@@ -1,16 +1,34 @@
 const express = require("express");
 const { assertAdminPin, verifyWebhookSignature } = require("./security");
 const ledger = require("./services/ledger");
+const {
+  verifySnippeWebhook,
+  mapSnippePaymentToLedger,
+  mapSnippePayoutEvent,
+} = require("./services/snippe");
 
 function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+function rawBody(req) {
+  return Buffer.isBuffer(req.body)
+    ? req.body
+    : Buffer.from(
+        typeof req.body === "string" ? req.body : JSON.stringify(req.body || {}),
+      );
 }
 
 function createRouter() {
   const router = express.Router();
 
   router.get("/health", (_req, res) => {
-    res.json({ status: "ok", service: "commis-ledger-api", ts: new Date().toISOString() });
+    res.json({
+      status: "ok",
+      service: "commis-ledger-api",
+      snippe: Boolean(process.env.SNIPPE_API_KEY?.trim()),
+      ts: new Date().toISOString(),
+    });
   });
 
   // Hotspot → ledger webhook (raw body for HMAC)
@@ -18,10 +36,7 @@ function createRouter() {
     "/api/webhooks/settlement",
     express.raw({ type: "*/*", limit: "1mb" }),
     asyncHandler(async (req, res) => {
-      const raw =
-        Buffer.isBuffer(req.body)
-          ? req.body
-          : Buffer.from(typeof req.body === "string" ? req.body : JSON.stringify(req.body || {}));
+      const raw = rawBody(req);
       const signature =
         req.get("X-Signature") ||
         req.get("x-signature") ||
@@ -49,12 +64,7 @@ function createRouter() {
     "/api/webhooks/payout",
     express.raw({ type: "*/*", limit: "1mb" }),
     asyncHandler(async (req, res) => {
-      const raw =
-        Buffer.isBuffer(req.body)
-          ? req.body
-          : Buffer.from(
-              typeof req.body === "string" ? req.body : JSON.stringify(req.body || {}),
-            );
+      const raw = rawBody(req);
       const signature =
         req.get("X-Signature") ||
         req.get("x-signature") ||
@@ -80,6 +90,69 @@ function createRouter() {
         failure_reason: payload.failure_reason || payload.reason,
       });
       return res.json(result);
+    }),
+  );
+
+  // Snippe collection + disbursement webhooks (signature: timestamp.rawBody)
+  router.post(
+    "/api/webhooks/snippe",
+    express.raw({ type: "*/*", limit: "1mb" }),
+    asyncHandler(async (req, res) => {
+      const raw = rawBody(req);
+      const verified = verifySnippeWebhook(
+        raw,
+        req.get("X-Webhook-Timestamp") || req.get("x-webhook-timestamp"),
+        req.get("X-Webhook-Signature") || req.get("x-webhook-signature"),
+      );
+      if (!verified.ok) {
+        return res.status(401).json({ error: verified.error });
+      }
+
+      let event;
+      try {
+        event = JSON.parse(raw.toString("utf8"));
+      } catch {
+        return res.status(400).json({ error: "Invalid JSON body" });
+      }
+
+      const type = String(event.type || event.event || "").toLowerCase();
+
+      if (type.startsWith("payment.")) {
+        const mapped = mapSnippePaymentToLedger(event);
+        if (!mapped.order_ref || !mapped.transaction_id) {
+          return res.status(400).json({
+            error: "Snippe payment event missing reference / order_ref",
+          });
+        }
+        const result = await ledger.upsertGatewayTransaction(mapped);
+        return res.status(200).json({
+          ok: true,
+          handled: type,
+          transaction: result.transaction,
+          commission: result.commission,
+        });
+      }
+
+      if (type.startsWith("payout.")) {
+        const mapped = mapSnippePayoutEvent(event);
+        if (!mapped.outcome) {
+          return res.status(200).json({ ok: true, ignored: type });
+        }
+        const key = mapped.batch_code || mapped.payment_ref;
+        if (!key) {
+          return res.status(400).json({
+            error: "Snippe payout event missing batch_code / reference",
+          });
+        }
+        const result = await ledger.settleBatch(key, {
+          outcome: mapped.outcome,
+          payment_ref: mapped.payment_ref || key,
+          failure_reason: mapped.failure_reason,
+        });
+        return res.status(200).json({ ok: true, handled: type, result });
+      }
+
+      return res.status(200).json({ ok: true, ignored: type || "unknown" });
     }),
   );
 

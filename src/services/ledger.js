@@ -567,7 +567,8 @@ async function createWithdrawalBatch({
     return { batch, locked_count: ids.length, amount_tzs: total, dest };
   });
 
-  // Initiate outside the lock: Mode B queues manually, or optional provider → PROCESSING.
+  // Initiate outside the lock: Snippe / provider / Mode B manual queue.
+  const { snippeConfigured } = require("./snippe");
   let payout = { mode: "manual", status: "QUEUED", provider_ref: null };
   try {
     payout = await initiatePayout({
@@ -579,16 +580,33 @@ async function createWithdrawalBatch({
       note,
     });
   } catch (err) {
-    if (config.payoutProviderUrl) {
+    if (snippeConfigured() || config.payoutProviderUrl) {
       await settleBatch(created.batch.code, {
         outcome: "FAILED",
         failure_reason: err.message || "Payout provider failed",
+        payment_ref: `FAIL-${created.batch.code}`,
       });
       throw err;
     }
   }
 
-  if (payout.status === "PROCESSING") {
+  if (payout.status === "FAILED") {
+    await settleBatch(created.batch.code, {
+      outcome: "FAILED",
+      failure_reason: payout.message || "Payout failed",
+      payment_ref: payout.provider_ref || `FAIL-${created.batch.code}`,
+    });
+    const failed = await query(`SELECT * FROM payout_batches WHERE code = $1`, [
+      created.batch.code,
+    ]);
+    created.batch = failed.rows[0] || created.batch;
+  } else if (payout.status === "PAID") {
+    const settled = await settleBatch(created.batch.code, {
+      outcome: "PAID",
+      payment_ref: payout.provider_ref || payout.external_ref || created.batch.code,
+    });
+    created.batch = settled.batch || created.batch;
+  } else if (payout.status === "PROCESSING") {
     const updated = await query(
       `UPDATE payout_batches
        SET status = 'PROCESSING',
@@ -635,7 +653,7 @@ async function settleBatch(
   return withTransaction(async (client) => {
     const found = await client.query(
       `SELECT * FROM payout_batches
-       WHERE id::text = $1 OR code = $1
+       WHERE id::text = $1 OR code = $1 OR payment_ref = $1
        FOR UPDATE`,
       [idOrCode],
     );
@@ -676,10 +694,11 @@ async function settleBatch(
         `UPDATE payout_batches
          SET status = 'FAILED',
              failure_reason = $2,
+             payment_ref = COALESCE($3, payment_ref),
              settled_at = NOW(),
              updated_at = NOW()
          WHERE id = $1`,
-        [batch.id, failure_reason || "Settlement failed"],
+        [batch.id, failure_reason || "Settlement failed", ref || null],
       );
       // Return funds to AVAILABLE: PENDING + clear batch link.
       await client.query(
