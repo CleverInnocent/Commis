@@ -5,7 +5,12 @@
 
 const crypto = require("crypto");
 const { config } = require("../config");
-const { normalizeTanzaniaMsisdn, detectTanzaniaMobileProvider } = require("./phone");
+const {
+  normalizeTanzaniaMsisdn,
+  detectTanzaniaMobileProvider,
+  canonicalizeProvider,
+  isValidTanzaniaMsisdn,
+} = require("./phone");
 const { timingSafeEqualString } = require("../security");
 
 function snippeConfigured() {
@@ -150,11 +155,12 @@ async function sendMobilePayout({
   requireSnippeApiKey();
 
   const phone = normalizeTanzaniaMsisdn(msisdn);
-  if (!phone || !/^255\d{9}$/.test(phone)) {
+  if (!phone || !isValidTanzaniaMsisdn(phone)) {
     const err = new Error(
       "Enter a valid Tanzania mobile number (07XXXXXXXX, 06XXXXXXXX, 255…, or +255…)",
     );
     err.status = 400;
+    err.code = "PHONE_INVALID";
     throw err;
   }
 
@@ -162,10 +168,14 @@ async function sendMobilePayout({
   if (!(amount > 0)) {
     const err = new Error("Payout amount must be greater than 0");
     err.status = 400;
+    err.code = "AMOUNT_INVALID";
     throw err;
   }
 
+  // Channel alignment: NDC detection wins over UI/settings labels.
   const detected = detectTanzaniaMobileProvider(phone);
+  const requested = canonicalizeProvider(provider);
+  const network = detected || requested || "MPESA";
   const body = {
     amount,
     channel: "mobile",
@@ -174,7 +184,8 @@ async function sendMobilePayout({
     narration: String(narration || `Commis ${batch_code}`).slice(0, 200),
     metadata: {
       batch_code: batch_code,
-      network_hint: snippeNetworkHint(detected || provider),
+      network_hint: snippeNetworkHint(network),
+      network_code: network,
       source: "commis",
     },
   };
@@ -280,6 +291,101 @@ function mapSnippePayoutEvent(event) {
   };
 }
 
+/**
+ * GET /v1/payments/balance — main Snippe account (collection/disbursement wallet).
+ * Never logs or returns secrets. Returns a safe summary for the dashboard.
+ * @returns {{
+ *   configured: boolean,
+ *   provider: 'snippe'|null,
+ *   available_tzs: number|null,
+ *   balance_tzs: number|null,
+ *   currency: string,
+ *   error: string|null,
+ *   checked_at: string
+ * }}
+ */
+async function getSnippeAccountBalance() {
+  const checkedAt = new Date().toISOString();
+  if (!snippeConfigured()) {
+    return {
+      configured: false,
+      provider: null,
+      available_tzs: null,
+      balance_tzs: null,
+      currency: "TZS",
+      error: "SNIPPE_API_KEY not configured",
+      checked_at: checkedAt,
+    };
+  }
+
+  const base = (config.snippeBaseUrl || "https://api.snippe.sh").replace(/\/$/, "");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(`${base}/v1/payments/balance`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${config.snippeApiKey}`,
+      },
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg =
+        data?.message ||
+        data?.error ||
+        data?.errors?.[0]?.message ||
+        `Snippe balance error (${res.status})`;
+      return {
+        configured: true,
+        provider: "snippe",
+        available_tzs: null,
+        balance_tzs: null,
+        currency: "TZS",
+        error: msg,
+        checked_at: checkedAt,
+      };
+    }
+    const body = data.data || data;
+    const available = Number(
+      body?.available?.value ?? body?.available ?? body?.available_balance ?? NaN,
+    );
+    const balance = Number(
+      body?.balance?.value ?? body?.balance ?? body?.total_balance ?? available,
+    );
+    const currency =
+      body?.available?.currency ||
+      body?.balance?.currency ||
+      body?.currency ||
+      "TZS";
+    return {
+      configured: true,
+      provider: "snippe",
+      available_tzs: Number.isFinite(available) ? available : null,
+      balance_tzs: Number.isFinite(balance) ? balance : null,
+      currency: String(currency || "TZS"),
+      error: null,
+      checked_at: checkedAt,
+    };
+  } catch (e) {
+    const aborted = e?.name === "AbortError";
+    return {
+      configured: true,
+      provider: "snippe",
+      available_tzs: null,
+      balance_tzs: null,
+      currency: "TZS",
+      error: aborted
+        ? "Snippe balance timed out"
+        : `Snippe unreachable: ${e.message || "network error"}`,
+      checked_at: checkedAt,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 module.exports = {
   snippeConfigured,
   verifySnippeWebhook,
@@ -287,4 +393,5 @@ module.exports = {
   mapSnippePayoutEvent,
   sendMobilePayout,
   snippeNetworkHint,
+  getSnippeAccountBalance,
 };

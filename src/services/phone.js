@@ -1,6 +1,7 @@
 /**
- * Tanzania mobile-money MSISDN helpers for Mode B payouts.
+ * Tanzania mobile-money MSISDN helpers for Mode B / AUTO payouts.
  * Accepts 07…/06…, 255…, +255… (spaces/dashes ok) → stores/sends 255XXXXXXXXX.
+ * Network (M-Pesa / Mixx / Airtel / Halotel) follows NDC when detectable.
  */
 
 const PROVIDER_PREFIXES = {
@@ -38,14 +39,35 @@ function digitsOnly(raw) {
   return String(raw || "").replace(/\D/g, "");
 }
 
-/** Local 0… / bare 9-digit / +255… → 255XXXXXXXXX. Empty input → "". */
+/**
+ * Local 0… / bare 9-digit / +255… → 255XXXXXXXXX. Empty input → "".
+ * Also recovers common mistypes like 2550XXXXXXXX (trunk 0 after country code).
+ */
 function normalizeTanzaniaMsisdn(raw) {
-  const digits = digitsOnly(raw);
+  let digits = digitsOnly(raw);
   if (!digits) return "";
-  if (digits.startsWith("255") && digits.length >= 12) return digits.slice(0, 12);
-  if (digits.startsWith("0") && digits.length >= 10) return `255${digits.slice(1, 10)}`;
-  if (digits.length === 9) return `255${digits}`;
-  if (digits.startsWith("255")) return digits;
+
+  // +2550XXXXXXXX or 2550XXXXXXXX → strip trunk 0 after country code
+  if (digits.startsWith("2550") && digits.length >= 13) {
+    digits = `255${digits.slice(4)}`;
+  }
+
+  if (digits.startsWith("255") && digits.length >= 12) {
+    return digits.slice(0, 12);
+  }
+
+  // National trunk: 07XXXXXXXX / 06XXXXXXXX (and longer pasted strings)
+  if (digits.startsWith("0") && digits.length >= 10) {
+    const national = digits.slice(1);
+    if (national.length >= 9) return `255${national.slice(0, 9)}`;
+  }
+
+  // Bare 9-digit subscriber (6…/7…)
+  if (digits.length === 9 && /^[67]/.test(digits)) {
+    return `255${digits}`;
+  }
+
+  if (digits.startsWith("255")) return digits.slice(0, Math.min(digits.length, 12));
   return digits;
 }
 
@@ -89,6 +111,15 @@ function canonicalizeProvider(raw) {
   if (PROVIDER_ALIASES[compact]) return PROVIDER_ALIASES[compact];
   const spaced = key.replace(/_/g, " ");
   if (PROVIDER_ALIASES[spaced]) return PROVIDER_ALIASES[spaced];
+  // Fuzzy: labels / free text
+  if (key.includes("AIRTEL")) return "AIRTEL_MONEY";
+  if (key.includes("HALO")) return "HALOPESA";
+  if (key.includes("TIGO") || key.includes("MIXX") || key.includes("YAS")) {
+    return "TIGO_PESA";
+  }
+  if (key.includes("PESA") || key.includes("VODACOM") || key.includes("MPESA")) {
+    return "MPESA";
+  }
   return null;
 }
 
@@ -99,14 +130,16 @@ function providerLabel(code) {
 
 /**
  * Normalize + validate phone for payout. Aligns network to NDC when possible.
- * @returns {{ msisdn: string, provider: string, providerLabel: string, detected: string|null }}
+ * @returns {{ msisdn: string, provider: string, providerLabel: string, detected: string|null, aligned: boolean }}
  */
 function resolvePayoutDestination({ phone, provider } = {}) {
   const trimmed = String(phone || "").trim();
   if (!trimmed) {
-    const err = new Error("Phone number is required");
+    const err = new Error(
+      "Save a mobile-money payout number in Settings before withdrawing",
+    );
     err.status = 400;
-    err.code = "PHONE_REQUIRED";
+    err.code = "PAYOUT_PROFILE_REQUIRED";
     throw err;
   }
 
@@ -122,13 +155,16 @@ function resolvePayoutDestination({ phone, provider } = {}) {
 
   const detected = detectTanzaniaMobileProvider(msisdn);
   const requested = canonicalizeProvider(provider);
+  // Channel alignment: NDC wins when known; otherwise honor saved/requested network.
   const resolved = detected || requested || "MPESA";
+  const aligned = Boolean(detected && requested && detected !== requested);
 
   return {
     msisdn,
     provider: resolved,
     providerLabel: providerLabel(resolved),
     detected,
+    aligned,
   };
 }
 

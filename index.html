@@ -425,6 +425,45 @@ function paintChrome(){
 }
 function badge(s){ return `<span class="b ${s}">${s}</span>`; }
 
+function mainAccountBlock(){
+  const m = S.overview?.main_account;
+  if(!m){
+    return `<div class="card panel">
+      <h2>Main account (Snippe)</h2>
+      <p class="mut">Loading wallet balance…</p>
+    </div>`;
+  }
+  if(!m.configured){
+    return `<div class="card panel">
+      <h2>Main account (Snippe)</h2>
+      <p class="mut">Disbursement API not configured on the ledger — wallet balance unavailable.</p>
+    </div>`;
+  }
+  if(m.error && m.available_tzs==null){
+    return `<div class="card panel">
+      <h2>Main account (Snippe)</h2>
+      <p class="err" style="margin:0">${esc(m.error)}</p>
+      <p class="mut" style="margin:8px 0 0">This is the Snippe wallet used for AUTO payouts — not your commission ledger.</p>
+    </div>`;
+  }
+  const when = m.checked_at ? new Date(m.checked_at).toLocaleString([],{dateStyle:'short',timeStyle:'short'}) : '—';
+  return `<div class="card panel">
+    <h2>Main account (Snippe)</h2>
+    <p class="mut">Wallet that funds AUTO withdrawals. Separate from commission available balance above.</p>
+    <div class="row" style="margin-top:12px;gap:12px;flex-wrap:wrap">
+      <div style="flex:1;min-width:140px">
+        <div class="k">Available to send</div>
+        <div class="v num" style="font-size:22px;margin-top:4px">${S.hide?'••••':money(m.available_tzs)}</div>
+      </div>
+      <div style="flex:1;min-width:140px">
+        <div class="k">Total balance</div>
+        <div class="v num" style="font-size:22px;margin-top:4px">${S.hide?'••••':money(m.balance_tzs)}</div>
+      </div>
+    </div>
+    <p class="mut" style="margin:10px 0 0">Checked · ${esc(when)}${m.error?` · <span class="err">${esc(m.error)}</span>`:''}</p>
+  </div>`;
+}
+
 function viewHome(){
   const s=st(); const recent=S.tx.slice(0,8);
   return `<div class="card panel">
@@ -435,6 +474,7 @@ function viewHome(){
       <button class="btn" onclick="S.tab='queue';paint(true)">Open queue (${S.bt.filter(b=>['QUEUED','PROCESSING','FAILED'].includes(b.status)).length})</button>
     </div>
   </div>
+  ${mainAccountBlock()}
   <div class="card panel">
     <h2>Recent activity</h2>
     <div class="tw"><table><thead><tr><th>Time</th><th>Gross</th><th class="n">Commission</th><th>Status</th></tr></thead>
@@ -535,8 +575,8 @@ function paint(forceView){
 }
 window.paint = paint;
 
-window.setCurrency = (code)=>{ S.display=code; try{localStorage.setItem('neon-cur',code)}catch{}; paintChrome(); };
-window.toggleHide = ()=>{ S.hide=!S.hide; try{localStorage.setItem('neon-hide', S.hide?'1':'0')}catch{}; paintChrome(); };
+window.setCurrency = (code)=>{ S.display=code; try{localStorage.setItem('neon-cur',code)}catch{}; paint(true); };
+window.toggleHide = ()=>{ S.hide=!S.hide; try{localStorage.setItem('neon-hide', S.hide?'1':'0')}catch{}; paint(true); };
 window.toggleSound = ()=>{ S.sound=!S.sound; $('soundChip').textContent = S.sound?'Sound on':'Sound off'; try{localStorage.setItem('neon-sound', S.sound?'1':'0')}catch{}; };
 
 async function refresh(manual){
@@ -627,7 +667,16 @@ window.rq = async ()=>{
     const out=await api('/api/batches/manual',{method:'POST',body:JSON.stringify({pin,destination:k,amount_tzs:amt})});
     closeM(); holdFresh(10000); S.tab='queue'; S.editing=false; await loadLive(); paint(true);
     const stBatch=out?.batch?.status||out?.payout?.status||'QUEUED';
-    toast(stBatch==='PAID'||out?.payout?.status==='PAID' ? `Paid ${fmtN(amt)} TZS via Snippe` : `Withdrawal ${fmtN(amt)} TZS · ${stBatch}`);
+    const destPhone=out?.destination?.msisdn||out?.destination?.provider||'';
+    if(stBatch==='PAID'||out?.payout?.status==='PAID'){
+      toast(`Paid ${fmtN(amt)} TZS`+(destPhone?` · ${destPhone}`:''));
+    }else if(stBatch==='PROCESSING'||out?.auto_payout){
+      toast(`AUTO payout ${fmtN(amt)} TZS · ${stBatch}`);
+    }else if(stBatch==='FAILED'){
+      toast(`Payout failed — balance restored. ${out?.batch?.failure_reason||out?.payout?.message||''}`.trim());
+    }else{
+      toast(`Withdrawal ${fmtN(amt)} TZS queued (Mode B) · ${stBatch}`);
+    }
   }catch(e){ $('pe').textContent=e.message; }
 };
 

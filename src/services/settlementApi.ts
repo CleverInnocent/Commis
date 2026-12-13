@@ -44,6 +44,21 @@ export function getOverview() {
   return api<Record<string, unknown>>("/api/overview");
 }
 
+/** Read-only Snippe main wallet balance (available + total). */
+export function getMainAccount() {
+  return api<{
+    main_account: {
+      configured: boolean;
+      provider: string | null;
+      available_tzs: number | null;
+      balance_tzs: number | null;
+      currency: string;
+      error: string | null;
+      checked_at: string;
+    };
+  }>("/api/main-account");
+}
+
 export function listCommissions(params: {
   status?: CommissionStatus;
   type?: FlowType;

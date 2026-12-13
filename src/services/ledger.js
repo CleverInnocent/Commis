@@ -175,8 +175,10 @@ async function upsertGatewayTransaction(payload) {
 }
 
 async function getOverview() {
-  const [balances, window24, window30, inflight, settings] = await Promise.all([
-    query(`
+  const { getSnippeAccountBalance } = require("./snippe");
+  const [balances, window24, window30, inflight, settings, mainAccount] =
+    await Promise.all([
+      query(`
       SELECT
         COALESCE(SUM(commission_tzs) FILTER (WHERE payout_status = 'PENDING'), 0) AS pending,
         COALESCE(SUM(commission_tzs) FILTER (WHERE payout_status = 'BATCHED'), 0) AS batched,
@@ -185,17 +187,17 @@ async function getOverview() {
         COUNT(*) FILTER (WHERE payout_status = 'BATCHED') AS batched_count
       FROM dev_commissions
     `),
-    query(`
+      query(`
       SELECT COALESCE(SUM(commission_tzs), 0) AS total
       FROM dev_commissions
       WHERE created_at >= NOW() - INTERVAL '24 hours'
     `),
-    query(`
+      query(`
       SELECT COALESCE(SUM(commission_tzs), 0) AS total
       FROM dev_commissions
       WHERE created_at >= NOW() - INTERVAL '30 days'
     `),
-    query(`
+      query(`
       SELECT
         COALESCE(SUM(amount_tzs) FILTER (WHERE status = 'PENDING'), 0) AS pending_volume,
         COUNT(*) FILTER (WHERE status = 'PENDING') AS pending_count,
@@ -204,8 +206,17 @@ async function getOverview() {
       WHERE is_test = false
         AND occurred_at >= NOW() - INTERVAL '30 days'
     `),
-    query(`SELECT * FROM developer_payout_settings WHERE id = 1`),
-  ]);
+      query(`SELECT * FROM developer_payout_settings WHERE id = 1`),
+      getSnippeAccountBalance().catch((err) => ({
+        configured: false,
+        provider: null,
+        available_tzs: null,
+        balance_tzs: null,
+        currency: "TZS",
+        error: err.message || "Balance lookup failed",
+        checked_at: new Date().toISOString(),
+      })),
+    ]);
 
   const b = balances.rows[0];
   const s = settings.rows[0];
@@ -222,6 +233,8 @@ async function getOverview() {
     gateway_pending_count: Number(inflight.rows[0].pending_count),
     gateway_completed_volume_30d_tzs: money(inflight.rows[0].completed_volume_30d),
     payout_settings: publicSettings(s),
+    /** Snippe main wallet (where disbursement funds sit) — read-only. */
+    main_account: mainAccount,
   };
 }
 
@@ -513,13 +526,23 @@ async function createWithdrawalBatch({
     const splits = Math.max(1, Math.ceil(total / maxSingle));
 
     const useBackup = destination === "backup";
-    const rawPhone =
+    const rawPhone = String(
       phone ||
-      account_ref ||
-      (useBackup ? settings.backup_account_ref : settings.primary_account_ref);
+        account_ref ||
+        (useBackup ? settings.backup_account_ref : settings.primary_account_ref) ||
+        "",
+    ).trim();
     const rawProvider = useBackup
       ? settings.backup_provider
       : settings.primary_provider;
+    if (!rawPhone) {
+      const err = new Error(
+        "Save a mobile-money payout number in Settings before withdrawing",
+      );
+      err.status = 400;
+      err.code = "PAYOUT_PROFILE_REQUIRED";
+      throw err;
+    }
     const resolved = resolvePayoutDestination({
       phone: rawPhone,
       provider: rawProvider,
@@ -569,7 +592,13 @@ async function createWithdrawalBatch({
 
   // Initiate outside the lock: Snippe / provider / Mode B manual queue.
   const { snippeConfigured } = require("./snippe");
-  let payout = { mode: "manual", status: "QUEUED", provider_ref: null };
+  const autoPayout = Boolean(snippeConfigured() || config.payoutProviderUrl);
+  let payout = {
+    mode: "manual",
+    status: "QUEUED",
+    provider_ref: null,
+    message: "Queued for manual mobile-money payout (Mode B)",
+  };
   try {
     payout = await initiatePayout({
       code: created.batch.code,
@@ -580,14 +609,23 @@ async function createWithdrawalBatch({
       note,
     });
   } catch (err) {
-    if (snippeConfigured() || config.payoutProviderUrl) {
-      await settleBatch(created.batch.code, {
-        outcome: "FAILED",
-        failure_reason: err.message || "Payout provider failed",
-        payment_ref: `FAIL-${created.batch.code}`,
-      });
-      throw err;
+    if (autoPayout) {
+      // Roll commissions back to AVAILABLE (PENDING) so the user can retry.
+      try {
+        await settleBatch(created.batch.code, {
+          outcome: "FAILED",
+          failure_reason: err.message || "Payout provider failed",
+          payment_ref: `FAIL-${created.batch.code}`,
+        });
+      } catch (settleErr) {
+        err.message = `${err.message}; also failed to release batch: ${settleErr.message}`;
+      }
+      const wrapped = err;
+      wrapped.status = err.status || 502;
+      wrapped.code = err.code || "PAYOUT_PROVIDER_FAILED";
+      throw wrapped;
     }
+    // Mode B: keep QUEUED for operator Mark paid.
   }
 
   if (payout.status === "FAILED") {
@@ -612,7 +650,7 @@ async function createWithdrawalBatch({
        SET status = 'PROCESSING',
            payment_ref = COALESCE($2, payment_ref),
            updated_at = NOW()
-       WHERE code = $1
+       WHERE code = $1 AND status IN ('QUEUED', 'PROCESSING')
        RETURNING *`,
       [created.batch.code, payout.provider_ref || null],
     );
@@ -629,6 +667,7 @@ async function createWithdrawalBatch({
       account_name: created.dest.account_name,
     },
     payout,
+    auto_payout: autoPayout,
   };
 }
 
@@ -663,12 +702,29 @@ async function settleBatch(
       err.status = 404;
       throw err;
     }
+    // Idempotent terminal states (webhook retries / double-clicks).
     if (batch.status === "PAID") {
-      return { batch, already: true };
+      if (wanted === "PAID") return { batch, already: true };
+      const err = new Error("Batch is already PAID and cannot change");
+      err.status = 409;
+      err.code = "BATCH_ALREADY_PAID";
+      throw err;
+    }
+    if (batch.status === "FAILED") {
+      if (wanted === "FAILED") return { batch, already: true };
+      const err = new Error(
+        "Failed batch cannot be marked PAID — request a new withdrawal",
+      );
+      err.status = 409;
+      err.code = "BATCH_ALREADY_FAILED";
+      throw err;
     }
     if (!["QUEUED", "PROCESSING"].includes(batch.status)) {
-      const err = new Error(`Batch cannot be settled from status ${batch.status}`);
+      const err = new Error(
+        `Batch cannot be settled from status ${batch.status} (allowed: QUEUED → PROCESSING → PAID|FAILED)`,
+      );
       err.status = 409;
+      err.code = "BATCH_BAD_TRANSITION";
       throw err;
     }
 
@@ -680,7 +736,7 @@ async function settleBatch(
              settled_at = NOW(),
              failure_reason = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
+         WHERE id = $1 AND status IN ('QUEUED', 'PROCESSING')`,
         [batch.id, ref],
       );
       await client.query(
@@ -697,7 +753,7 @@ async function settleBatch(
              payment_ref = COALESCE($3, payment_ref),
              settled_at = NOW(),
              updated_at = NOW()
-         WHERE id = $1`,
+         WHERE id = $1 AND status IN ('QUEUED', 'PROCESSING')`,
         [batch.id, failure_reason || "Settlement failed", ref || null],
       );
       // Return funds to AVAILABLE: PENDING + clear batch link.

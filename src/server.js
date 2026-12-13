@@ -50,6 +50,7 @@ app.use((err, _req, res, _next) => {
   }
   res.status(status).json({
     error: err.message || "Internal error",
+    ...(err.code ? { code: err.code } : {}),
   });
 });
 
