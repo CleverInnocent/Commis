@@ -1,10 +1,13 @@
 /**
- * Payout initiator: Snippe when SNIPPE_API_KEY is set, else Mode B manual queue,
- * else optional legacy PAYOUT_PROVIDER_URL.
+ * Payout initiator:
+ * 1) Snippe AUTO when SNIPPE_API_KEY is set
+ * 2) else optional legacy PAYOUT_PROVIDER_URL
+ * 3) else Mode B manual queue (operator Mark paid)
  */
 
 const { config } = require("../config");
 const { snippeConfigured, sendMobilePayout } = require("./snippe");
+const { normalizeTanzaniaMsisdn, isValidTanzaniaMsisdn } = require("./phone");
 
 /**
  * @param {{
@@ -17,10 +20,20 @@ const { snippeConfigured, sendMobilePayout } = require("./snippe");
  * }} batch
  */
 async function initiatePayout(batch) {
+  const msisdn = normalizeTanzaniaMsisdn(batch.msisdn);
+  if (!isValidTanzaniaMsisdn(msisdn)) {
+    const err = new Error(
+      "Enter a valid Tanzania mobile number (07XXXXXXXX, 06XXXXXXXX, 255…, or +255…)",
+    );
+    err.status = 400;
+    err.code = "PHONE_INVALID";
+    throw err;
+  }
+
   if (snippeConfigured()) {
     return sendMobilePayout({
       amount_tzs: batch.amount_tzs,
-      msisdn: batch.msisdn,
+      msisdn,
       recipient_name: batch.account_name || "Commission payout",
       narration: batch.note || `Commis withdraw ${batch.code}`,
       batch_code: batch.code,
@@ -34,7 +47,7 @@ async function initiatePayout(batch) {
       mode: "manual",
       status: "QUEUED",
       provider_ref: null,
-      message: "Queued for manual mobile-money payout",
+      message: "Queued for manual mobile-money payout (Mode B)",
     };
   }
 
@@ -56,7 +69,7 @@ async function initiatePayout(batch) {
         external_id: batch.code,
         amount_tzs: batch.amount_tzs,
         currency: "TZS",
-        msisdn: batch.msisdn,
+        msisdn,
         provider: batch.provider,
         account_name: batch.account_name || "",
         note: batch.note || "",
@@ -67,6 +80,7 @@ async function initiatePayout(batch) {
       `Payout provider unreachable: ${e.message || "network error"}`,
     );
     err.status = 502;
+    err.code = "PAYOUT_PROVIDER_UNREACHABLE";
     throw err;
   }
 
@@ -75,13 +89,22 @@ async function initiatePayout(batch) {
     const err = new Error(
       data.error || data.message || `Payout provider error (${res.status})`,
     );
-    err.status = 502;
+    err.status = res.status >= 400 && res.status < 500 ? 400 : 502;
+    err.code = "PAYOUT_PROVIDER_ERROR";
     throw err;
+  }
+
+  const rawStatus = String(data.status || data.outcome || "PROCESSING").toUpperCase();
+  let status = "PROCESSING";
+  if (rawStatus === "PAID" || rawStatus === "COMPLETED" || rawStatus === "SUCCESS") {
+    status = "PAID";
+  } else if (rawStatus === "FAILED" || rawStatus === "CANCELLED") {
+    status = "FAILED";
   }
 
   return {
     mode: "provider",
-    status: "PROCESSING",
+    status,
     provider_ref: data.provider_ref || data.id || data.reference || null,
     message: data.message || "Payout submitted to provider",
   };

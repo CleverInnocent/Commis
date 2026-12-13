@@ -23,10 +23,14 @@ function createRouter() {
   const router = express.Router();
 
   router.get("/health", (_req, res) => {
+    const snippe = Boolean(process.env.SNIPPE_API_KEY?.trim());
+    const legacyProvider = Boolean(process.env.PAYOUT_PROVIDER_URL?.trim());
     res.json({
       status: "ok",
       service: "commis-ledger-api",
-      snippe: Boolean(process.env.SNIPPE_API_KEY?.trim()),
+      snippe,
+      auto_payout: snippe || legacyProvider,
+      mode: snippe || legacyProvider ? "auto" : "mode_b_manual",
       ts: new Date().toISOString(),
     });
   });
@@ -163,6 +167,15 @@ function createRouter() {
     "/api/overview",
     asyncHandler(async (_req, res) => {
       res.json(await ledger.getOverview());
+    }),
+  );
+
+  // Read-only: main Snippe disbursement/collection wallet balance
+  router.get(
+    "/api/main-account",
+    asyncHandler(async (_req, res) => {
+      const { getSnippeAccountBalance } = require("./services/snippe");
+      res.json({ main_account: await getSnippeAccountBalance() });
     }),
   );
 

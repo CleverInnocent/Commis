@@ -15,7 +15,7 @@
 | `COMMISSION_RATE_WITHDRAWAL_PCT` | Withdrawal commission % | `0` | Ledger API |
 | `AUTO_BATCH_ENABLED` | Run 12h auto queue (`true`/`false`) | `false` | Ledger API |
 | `AUTO_BATCH_CRON` | Cron for `AUTO_12H` (only if enabled) | `0 */12 * * *` | Ledger API |
-| `SNIPPE_API_KEY` | Snippe Bearer API key for `/v1/payouts/send` | `snippe_live_…` | Ledger API |
+| `SNIPPE_API_KEY` | Snippe Bearer API key for `/v1/payouts/send` + dashboard main-wallet balance (`/v1/payments/balance`) | `snippe_live_…` | Ledger API |
 | `SNIPPE_WEBHOOK_SECRET` | Snippe webhook HMAC signing key | `whsec_…` | Ledger API |
 | `SNIPPE_BASE_URL` | Snippe API origin (optional) | `https://api.snippe.sh` | Ledger API |
 | `COMMIS_PUBLIC_URL` | Public ledger origin for Snippe `webhook_url` | `https://commisi.onrender.com` | Ledger API |
