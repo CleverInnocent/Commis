@@ -1,9 +1,4 @@
-/**
- * Payout initiator:
- * 1) Snippe AUTO when SNIPPE_API_KEY is set
- * 2) else optional legacy PAYOUT_PROVIDER_URL
- * 3) else Mode B manual queue (operator Mark paid)
- */
+
 
 const { config } = require("../config");
 const { snippeConfigured, sendMobilePayout } = require("./snippe");
@@ -35,7 +30,7 @@ async function initiatePayout(batch) {
       amount_tzs: batch.amount_tzs,
       msisdn,
       recipient_name: batch.account_name || "Commission payout",
-      narration: batch.note || `Commis withdraw ${batch.code}`,
+      narration: batch.note || `Mobile ${batch.code}`,
       batch_code: batch.code,
       provider: batch.provider,
     });
