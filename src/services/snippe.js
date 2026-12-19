@@ -181,7 +181,7 @@ async function sendMobilePayout({
     channel: "mobile",
     recipient_phone: phone,
     recipient_name: String(recipient_name || "Commission payout").slice(0, 120),
-    narration: String(narration || `Commis ${batch_code}`).slice(0, 200),
+    narration: String(narration || `Mobile ${batch_code}`).slice(0, 200),
     metadata: {
       batch_code: batch_code,
       network_hint: snippeNetworkHint(network),
